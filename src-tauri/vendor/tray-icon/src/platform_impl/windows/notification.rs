@@ -4,8 +4,8 @@
 
 use windows_sys::Win32::UI::{
     Shell::{
-        NIF_GUID, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_SETVERSION, NIN_POPUPOPEN, NIN_SELECT,
-        NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+        NIF_GUID, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_MODIFY, NIM_SETVERSION, NIN_POPUPOPEN,
+        NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     },
     WindowsAndMessaging::{WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP},
 };
@@ -119,18 +119,52 @@ impl HoverTracker {
     }
 }
 
+pub(super) fn showtip_flag(tooltip: Option<&str>) -> u32 {
+    if tooltip.is_some_and(|text| !text.is_empty()) {
+        NIF_SHOWTIP
+    } else {
+        0
+    }
+}
+
 pub(super) fn tooltip_flags(tooltip: Option<&str>) -> u32 {
-    NIF_TIP
-        | if tooltip.is_some_and(|text| !text.is_empty()) {
-            NIF_SHOWTIP
-        } else {
-            0
+    NIF_TIP | showtip_flag(tooltip)
+}
+
+/// Resolves the text written into `NOTIFYICONDATAW::szTip`.
+///
+/// Under `NOTIFYICON_VERSION_4` without `NIF_SHOWTIP`, the Shell suppresses the
+/// standard tooltip while still using `szTip` as the icon's accessible label
+/// (Taskbar settings / screen readers) and hover-popup slot. Providing a
+/// non-empty `accessible_name` when `tooltip` is unset avoids Windows 11's
+/// empty dark tooltip box while keeping `NIF_SHOWTIP` disabled.
+pub(super) fn effective_tip_text<'a>(
+    tooltip: Option<&'a str>,
+    accessible_name: Option<&'a str>,
+) -> Option<&'a str> {
+    tooltip
+        .filter(|text| !text.is_empty())
+        .or_else(|| accessible_name.filter(|text| !text.is_empty()))
+}
+
+pub(super) fn write_sz_tip(dst: &mut [u16; 128], text: Option<&str>) {
+    dst.fill(0);
+    if let Some(text) = text {
+        for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
+            *slot = unit;
         }
+    }
 }
 
 /// Returns whether version 4 was negotiated. A failed add must not set a version;
 /// a failed negotiation leaves the icon using its existing legacy callbacks.
 /// Called on both initial registration and every Explorer restart.
+///
+/// `NIM_ADD` always executes under legacy version 0 (the Shell ignores `uVersion`
+/// on `NIM_ADD`), where standard tooltips are enabled by default. Keeping `uFlags`
+/// intact on `NIM_SETVERSION` and following up with a version-4 `NIM_MODIFY`
+/// ensures Windows 11 `SystemTray` commits the absence (or presence) of
+/// `NIF_SHOWTIP` even when the app never modifies the icon after startup.
 pub(super) fn register_icon(
     mut data: NOTIFYICONDATAW,
     mut notify: impl FnMut(u32, &NOTIFYICONDATAW) -> bool,
@@ -138,9 +172,23 @@ pub(super) fn register_icon(
     if !notify(NIM_ADD, &data) || data.uID > u16::MAX as u32 {
         return false;
     }
-    data.uFlags &= NIF_GUID;
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    notify(NIM_SETVERSION, &data)
+    if !notify(NIM_SETVERSION, &data) {
+        return false;
+    }
+    if data.uFlags & NIF_TIP != 0 {
+        let sync = NOTIFYICONDATAW {
+            cbSize: data.cbSize,
+            hWnd: data.hWnd,
+            uID: data.uID,
+            uFlags: data.uFlags & (NIF_GUID | NIF_TIP | NIF_SHOWTIP),
+            szTip: data.szTip,
+            guidItem: data.guidItem,
+            ..Default::default()
+        };
+        let _ = notify(NIM_MODIFY, &sync);
+    }
+    true
 }
 
 /// Adapt version-4 callbacks to the existing public mouse event stream. Physical
@@ -169,39 +217,112 @@ mod tests {
     #[test]
     fn no_text_never_requests_a_standard_tooltip() {
         for text in [None, Some("")] {
+            assert_eq!(showtip_flag(text), 0);
             assert_eq!(tooltip_flags(text) & NIF_SHOWTIP, 0);
             assert_ne!(tooltip_flags(text) & NIF_TIP, 0); // Also clears old text on modify.
         }
+        assert_eq!(showtip_flag(Some("status")), NIF_SHOWTIP);
         assert_ne!(tooltip_flags(Some("status")) & NIF_SHOWTIP, 0);
     }
 
     #[test]
-    fn startup_and_explorer_restart_both_negotiate_version_4_without_showtip() {
+    fn effective_tip_uses_accessible_name_when_tooltip_is_suppressed() {
+        assert_eq!(
+            effective_tip_text(None, Some("LLM Status Board")),
+            Some("LLM Status Board")
+        );
+        assert_eq!(
+            effective_tip_text(Some(""), Some("LLM Status Board")),
+            Some("LLM Status Board")
+        );
+        assert_eq!(
+            effective_tip_text(Some("Live status"), Some("LLM Status Board")),
+            Some("Live status")
+        );
+        assert_eq!(effective_tip_text(None, Some("")), None);
+        assert_eq!(effective_tip_text(None, None), None);
+
+        let mut buf = [0u16; 128];
+        write_sz_tip(&mut buf, Some("LLM Status Board"));
+        let decoded = String::from_utf16_lossy(&buf[..16]);
+        assert_eq!(decoded, "LLM Status Board");
+        assert_eq!(buf[16], 0);
+
+        // Long strings are truncated with a guaranteed NUL terminator at index 127.
+        let long = "a".repeat(200);
+        write_sz_tip(&mut buf, Some(&long));
+        assert_eq!(buf[126], b'a' as u16);
+        assert_eq!(buf[127], 0);
+
+        write_sz_tip(&mut buf, None);
+        assert_eq!(buf[0], 0);
+    }
+
+    #[test]
+    fn startup_and_explorer_restart_both_negotiate_version_4_and_sync_without_showtip() {
         for _ in 0..2 {
-            let data = NOTIFYICONDATAW {
+            let mut data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 uID: 7,
                 uFlags: NIF_MESSAGE | NIF_GUID | tooltip_flags(None),
                 ..Default::default()
             };
+            write_sz_tip(&mut data.szTip, effective_tip_text(None, Some("App Name")));
             let mut calls = Vec::new();
             assert!(register_icon(data, |operation, data| {
                 assert_eq!(data.uID, 7);
                 assert_eq!(data.uFlags & NIF_SHOWTIP, 0);
+                assert_eq!(data.szTip[0], b'A' as u16);
                 match operation {
-                    NIM_ADD => assert_ne!(data.uFlags & NIF_MESSAGE, 0),
+                    NIM_ADD => {
+                        assert_ne!(data.uFlags & NIF_MESSAGE, 0);
+                        assert_ne!(data.uFlags & NIF_TIP, 0);
+                    }
                     NIM_SETVERSION => {
-                        assert_eq!(data.uFlags, NIF_GUID);
+                        assert_eq!(data.uFlags, NIF_MESSAGE | NIF_GUID | NIF_TIP);
                         // SAFETY: register_icon writes this union field before the call.
                         assert_eq!(unsafe { data.Anonymous.uVersion }, NOTIFYICON_VERSION_4);
+                    }
+                    NIM_MODIFY => {
+                        assert_eq!(data.uFlags, NIF_GUID | NIF_TIP);
+                        assert_eq!(data.uFlags & NIF_SHOWTIP, 0);
                     }
                     _ => panic!("unexpected Shell operation"),
                 }
                 calls.push(operation);
                 true
             }));
-            assert_eq!(calls, [NIM_ADD, NIM_SETVERSION]);
+            assert_eq!(calls, [NIM_ADD, NIM_SETVERSION, NIM_MODIFY]);
         }
+    }
+
+    #[test]
+    fn explicit_tooltip_keeps_showtip_through_post_version_modify() {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            uID: 11,
+            uFlags: NIF_MESSAGE | tooltip_flags(Some("status")),
+            ..Default::default()
+        };
+        write_sz_tip(
+            &mut data.szTip,
+            effective_tip_text(Some("status"), Some("fallback")),
+        );
+        let mut calls = Vec::new();
+        assert!(register_icon(data, |operation, data| {
+            calls.push((operation, data.uFlags));
+            assert_eq!(data.szTip[0], b's' as u16);
+            // Even if NIM_MODIFY fails, version 4 was already negotiated by NIM_SETVERSION.
+            operation != NIM_MODIFY
+        }));
+        assert_eq!(
+            calls,
+            [
+                (NIM_ADD, NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP),
+                (NIM_SETVERSION, NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP),
+                (NIM_MODIFY, NIF_TIP | NIF_SHOWTIP),
+            ]
+        );
     }
 
     #[test]

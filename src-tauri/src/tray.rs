@@ -307,7 +307,9 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // 悬停只显示自定义「用量总结」。Windows 由 vendor/tray-icon 使用 VERSION_4
-    // 并关闭 NIF_SHOWTIP；仅不设置文字仍可能让旧版协议显示空白系统提示框。
+    // 关闭 NIF_SHOWTIP 并在 NIM_SETVERSION 后发送一次 NIM_MODIFY 提交标志；
+    // 同时仅在 Windows 提供无障碍标题写入非空 szTip，避免 Windows 11 长时间悬停时
+    // 弹出空白黑色原生提示框（macOS 不传 title，避免状态栏图标旁出现文字）。
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         // 左键不弹菜单（交给 on_tray_icon_event 做显示/聚焦），菜单只在右键弹出
@@ -385,6 +387,10 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
         });
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.title("LLM Status Board");
+    }
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }

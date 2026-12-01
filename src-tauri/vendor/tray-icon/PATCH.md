@@ -6,14 +6,21 @@ The original MIT and Apache-2.0 license files are included.
 
 Only the Windows backend is changed. It registers each icon with
 `NOTIFYICON_VERSION_4` and requests `NIF_SHOWTIP` only for nonempty tooltips.
-Omitting tooltip text in the legacy protocol can still leave an empty native
-tooltip over the application's custom summary window.
+Because `NIM_ADD` always runs under legacy version 0 (where standard tooltips
+are enabled by default), registration preserves `uFlags` on `NIM_SETVERSION`
+and immediately follows with a version-4 `NIM_MODIFY` so Windows 11's
+`SystemTray` commits the absence (or presence) of `NIF_SHOWTIP` even when the
+app never calls `set_icon` or `set_tooltip` after startup. When `tooltip` is
+omitted, `attrs.title` may supply a nonempty accessible `szTip` label (without
+`NIF_SHOWTIP`) so Windows 11 suppresses the empty native tooltip box while
+keeping a valid accessible name and `NIN_POPUPOPEN` slot.
 
 Version 4 packs the icon ID into the high word of the callback parameter and
 uses `NIN_SELECT` / `NIN_KEYSELECT` for activation and `WM_CONTEXTMENU` for menus.
 The callback adapter preserves the existing public events without emitting
 duplicate button-up events. Explorer restart re-registration repeats version
-negotiation. If negotiation fails, callbacks retain the legacy interpretation.
+negotiation and the post-version modify sync. If negotiation fails, callbacks
+retain the legacy interpretation.
 
 `notification.rs` accepts a fake Shell function so the app's unit tests exercise
 the actual registration and callback implementation on Linux, macOS and Windows.

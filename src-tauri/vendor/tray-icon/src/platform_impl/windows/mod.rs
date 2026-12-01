@@ -62,6 +62,7 @@ struct TrayUserData {
     hpopupmenu: Option<HMENU>,
     icon: Option<Icon>,
     tooltip: Option<String>,
+    title: Option<String>,
     hover: notification::HoverTracker,
     last_rect: Option<RECT>,
     menu_on_left_click: bool,
@@ -78,7 +79,7 @@ impl TrayUserData {
             unsafe { KillTimer(self.hwnd, WM_USER_LEAVE_TIMER_ID as _) };
         }
         let mut nid = NOTIFYICONDATAW {
-            uFlags: NIF_STATE,
+            uFlags: NIF_STATE | notification::showtip_flag(self.tooltip.as_deref()),
             hWnd: self.hwnd,
             uID: self.internal_id,
             dwState: if visible { 0 } else { NIS_HIDDEN },
@@ -96,6 +97,8 @@ pub struct TrayIcon {
     menu: Option<Box<dyn menu::ContextMenu>>,
     internal_id: u32,
     guid: Option<GUID>,
+    tooltip: Option<String>,
+    title: Option<String>,
 }
 
 impl TrayIcon {
@@ -124,6 +127,7 @@ impl TrayIcon {
                 hpopupmenu: attrs.menu.as_ref().map(|m| m.hpopupmenu() as _),
                 icon: attrs.icon.clone(),
                 tooltip: attrs.tooltip.clone(),
+                title: attrs.title.clone(),
                 hover: notification::HoverTracker::default(),
                 last_rect: None,
                 menu_on_left_click: attrs.menu_on_left_click,
@@ -165,8 +169,15 @@ impl TrayIcon {
 
             // The hidden window owns this data from WM_NCCREATE until WM_DESTROY.
             let userdata = &mut *(util::get_window_long(hwnd, GWL_USERDATA) as *mut TrayUserData);
-            userdata.version_4 =
-                register_tray_icon(hwnd, internal_id, guid, &hicon, &attrs.tooltip, true);
+            userdata.version_4 = register_tray_icon(
+                hwnd,
+                internal_id,
+                guid,
+                &hicon,
+                &attrs.tooltip,
+                &attrs.title,
+                true,
+            );
 
             if let Some(menu) = &attrs.menu {
                 menu.attach_menu_subclass_for_hwnd(hwnd as _);
@@ -177,6 +188,8 @@ impl TrayIcon {
                 internal_id,
                 guid,
                 menu: attrs.menu,
+                tooltip: attrs.tooltip,
+                title: attrs.title,
             })
         }
     }
@@ -184,7 +197,7 @@ impl TrayIcon {
     pub fn set_icon(&mut self, icon: Option<Icon>) -> crate::Result<()> {
         unsafe {
             let mut nid = NOTIFYICONDATAW {
-                uFlags: NIF_ICON,
+                uFlags: NIF_ICON | notification::showtip_flag(self.tooltip.as_deref()),
                 hWnd: self.hwnd,
                 uID: self.internal_id,
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -196,7 +209,7 @@ impl TrayIcon {
             }
             apply_guid(&mut nid, self.guid);
 
-            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) == FALSE {
                 return Err(crate::Error::OsError(std::io::Error::last_os_error()));
             }
 
@@ -236,30 +249,32 @@ impl TrayIcon {
 
     pub fn set_tooltip<S: AsRef<str>>(&mut self, tooltip: Option<S>) -> crate::Result<()> {
         unsafe {
+            let tip_ref = tooltip.as_ref().map(|text| text.as_ref());
             let mut nid = NOTIFYICONDATAW {
-                uFlags: notification::tooltip_flags(tooltip.as_ref().map(|text| text.as_ref())),
+                uFlags: notification::tooltip_flags(tip_ref),
                 hWnd: self.hwnd,
                 uID: self.internal_id,
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 ..std::mem::zeroed()
             };
-            if let Some(tooltip) = &tooltip {
-                let tip = util::encode_wide(tooltip.as_ref());
-                #[allow(clippy::manual_memcpy)]
-                for i in 0..tip.len().min(128) {
-                    nid.szTip[i] = tip[i];
-                }
-            }
+            notification::write_sz_tip(
+                &mut nid.szTip,
+                notification::effective_tip_text(tip_ref, self.title.as_deref()),
+            );
+            apply_guid(&mut nid, self.guid);
 
-            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) == FALSE {
                 return Err(crate::Error::OsError(std::io::Error::last_os_error()));
             }
+
+            let owned = tooltip.map(|t| t.as_ref().to_string());
+            self.tooltip = owned.clone();
 
             // send the new tooltip to the subclass proc to store it in the tray data
             SendMessageW(
                 self.hwnd,
                 WM_USER_UPDATE_TRAYTOOLTIP,
-                Box::into_raw(Box::new(tooltip.map(|t| t.as_ref().to_string()))) as _,
+                Box::into_raw(Box::new(owned)) as _,
                 0,
             );
         }
@@ -384,6 +399,7 @@ unsafe extern "system" fn tray_proc(
                 userdata.guid,
                 &userdata.icon.as_ref().map(|i| i.inner.as_raw_handle()),
                 &userdata.tooltip,
+                &userdata.title,
                 userdata.visible,
             );
             // The icon was recreated; its first move must generate Enter again.
@@ -663,6 +679,7 @@ unsafe fn register_tray_icon(
     guid: Option<GUID>,
     hicon: &Option<HICON>,
     tooltip: &Option<String>,
+    title: &Option<String>,
     visible: bool,
 ) -> bool {
     let mut h_icon = std::ptr::null_mut();
@@ -674,13 +691,10 @@ unsafe fn register_tray_icon(
         h_icon = *hicon;
     }
 
-    if let Some(tooltip) = tooltip {
-        let tip = util::encode_wide(tooltip);
-        #[allow(clippy::manual_memcpy)]
-        for i in 0..tip.len().min(128) {
-            sz_tip[i] = tip[i];
-        }
-    }
+    notification::write_sz_tip(
+        &mut sz_tip,
+        notification::effective_tip_text(tooltip.as_deref(), title.as_deref()),
+    );
 
     #[allow(non_snake_case)]
     let dwState = if !visible {
@@ -705,7 +719,7 @@ unsafe fn register_tray_icon(
     apply_guid(&mut nid, guid);
 
     notification::register_icon(nid, |operation, data| {
-        Shell_NotifyIconW(operation, data) == TRUE
+        Shell_NotifyIconW(operation, data) != FALSE
     })
 }
 
